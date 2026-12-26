@@ -1,0 +1,64 @@
+name: Build bootloader
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TOOLCHAIN_VERSION: "13.4.1"
+  TOOLCHAIN_SHA256: 22dbe2fc5195a24736b0b091a2f53f609ad0f6a35b45bfa8db8c2176c28f9a70
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache TriCore GCC
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/tricore
+          key: tricore-gcc-${{ runner.os }}-${{ env.TOOLCHAIN_VERSION }}
+
+      - name: Download TriCore GCC
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 3 -o /tmp/tricore.tar.gz \
+            "https://github.com/NoMore201/tricore-gcc-toolchain/releases/download/${TOOLCHAIN_VERSION}/tricore-gcc-${TOOLCHAIN_VERSION}-linux.tar.gz"
+          echo "${TOOLCHAIN_SHA256}  /tmp/tricore.tar.gz" | sha256sum -c -
+          mkdir -p ~/tricore
+          tar -xzf /tmp/tricore.tar.gz -C ~/tricore
+
+      - name: Show toolchain and device headers
+        run: |
+          ~/tricore/bin/tricore-elf-gcc --version
+          find ~/tricore \( -name 'tc1791*' -o -name intrinsics.h -o -name cint.h \) -print
+
+      - name: Build
+        working-directory: Bootloader_2/iRAM
+        run: |
+          export TRICORE_TOOLS="$HOME/tricore"
+          make clean
+          make all
+
+      - name: Create bootloader.bin
+        working-directory: Bootloader_2/iRAM
+        run: |
+          ~/tricore/bin/tricore-elf-objcopy -O binary Bootloader_2.elf bootloader.bin
+          ~/tricore/bin/tricore-elf-size Bootloader_2.elf
+          ls -l bootloader.bin
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootloader
+          path: |
+            Bootloader_2/iRAM/bootloader.bin
+            Bootloader_2/iRAM/Bootloader_2.elf
+            Bootloader_2/iRAM/Bootloader_2.map
+          if-no-files-found: error
