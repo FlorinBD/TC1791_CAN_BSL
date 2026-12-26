@@ -1,5 +1,6 @@
 # TC1791_CAN_BSL
 CAN Bootstrap Loader (BSL) for Tricore AudoMAX (TC1791 and friends) based on https://github.com/bri3d/TC1791_CAN_BSL but with a diffrent toolchain from https://github.com/NoMore201/tricore-gcc-toolchain, similar with https://github.com/TheFlashBold/TC1791_CAN_BSL
+LZ4 write support added from TheFlashBold repo
 
 # Background
 By setting the HWCFG register on Tricore processors to a specific value, the Mask ROM / Boot ROM in the CPU will enter a serial-based or CAN-based Bootstrap Loader.
@@ -70,6 +71,8 @@ Connect the following pins of the left-hand connector when looking at the opened
 * Install [uv](https://docs.astral.sh/uv/getting-started/installation/), which manages the Python interpreter and dependencies for the tools in this repo. Nothing else needs to be installed by hand - `uv run <script>` creates and syncs `.venv` from `pyproject.toml`/`uv.lock` on first use. To pre-create the environment, run `uv sync`.
 * Clone https://github.com/bri3d/Simos18_SBOOT into a sibling directory and compile `twister.c` 
 * Clone https://github.com/resilar/crchack into a sibling directory and compile it per instructions.
+
+You can also use a signal generator to provide 3.2 kHz PWM signals for SBOOT, so you have to supply them externally. WARNING!! Use a 5V level shifter
 
 # "Bench reading" a Simos18 ECU:
 
