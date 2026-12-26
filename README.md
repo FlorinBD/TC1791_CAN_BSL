@@ -1,5 +1,5 @@
 # TC1791_CAN_BSL
-CAN Bootstrap Loader (BSL) for Tricore AudoMAX (TC1791 and friends) based on https://github.com/bri3d/TC1791_CAN_BSL but with a diffrent toolchain
+CAN Bootstrap Loader (BSL) for Tricore AudoMAX (TC1791 and friends) based on https://github.com/bri3d/TC1791_CAN_BSL but with a diffrent toolchain from https://github.com/NoMore201/tricore-gcc-toolchain, similar with https://github.com/TheFlashBold/TC1791_CAN_BSL
 
 # Background
 By setting the HWCFG register on Tricore processors to a specific value, the Mask ROM / Boot ROM in the CPU will enter a serial-based or CAN-based Bootstrap Loader.

@@ -68,6 +68,7 @@
 typedef unsigned char  ubyte;    // 1 byte unsigned; prefix: ub 
 typedef signed char    sbyte;    // 1 byte signed;   prefix: sb 
 typedef signed short   sshort;   // 2 byte signed;   prefix: ss 
+typedef unsigned short ushort;   // 2 byte unsigned; prefix: us
 typedef unsigned int   uword;    // 4 byte unsigned; prefix: uw 
 typedef signed int     sword;    // 4 byte signed;   prefix: sw 
 
@@ -161,7 +162,10 @@ void MAIN_vWriteWDTCON0(uword uwValue);
 //
 //****************************************************************************
 
-#define MAIN_vSetENDINIT() MAIN_vWriteWDTCON0(WDT_CON0.reg | 0x00000001)
+#define MAIN_vSetENDINIT() \
+	do { \
+		MAIN_vWriteWDTCON0(WDT_CON0.reg | 0x00000001); \
+	} while (0)
 
 
 //****************************************************************************
@@ -187,7 +191,12 @@ void MAIN_vWriteWDTCON0(uword uwValue);
 //
 //****************************************************************************
 
-#define MAIN_vResetENDINIT() MAIN_vWriteWDTCON0(WDT_CON0.reg & ~0x00000001);while (WDT_CON0.bits.ENDINIT != 0)
+#define MAIN_vResetENDINIT() \
+	do { \
+		MAIN_vWriteWDTCON0(WDT_CON0.reg & ~0x00000001); \
+		while (WDT_CON0.bits.ENDINIT != 0) { \
+		} \
+	} while (0)
 
 
 //****************************************************************************
@@ -206,9 +215,7 @@ void MAIN_vWriteWDTCON0(uword uwValue);
 
 #include  <tc1791.h> 
 #include  <machine/intrinsics.h>
-#include  <machine/cint.h>
 #include  <string.h>
-#include  <sys/types.h> 
 #include  "CAN.h"
 #include  "FLASH.h"
 
@@ -223,14 +230,17 @@ enum CAN_COMMAND {
 	UNLOCK_PASSWORD = 4,
 	ERASE_SECTOR = 5,
 	WRITE_PAGE = 6,
-	READ_COMPRESSED = 7
+	READ_COMPRESSED = 7,
+	WRITE_COMPRESSED = 8
 };
 
 enum CURRENT_STATUS {
 	WAIT_COMMAND = 0,
 	WAIT_WRITE32_DATA = 1,
 	WAIT_WRITEPAGE_DATA = 2,
-	WAIT_PASSWORD_DATA = 3
+	WAIT_PASSWORD_DATA = 3,
+	WAIT_COMPRESSED_WRITE_META = 4,
+	WAIT_COMPRESSED_WRITE_DATA = 5
 };
 
 struct bootloader_state {
@@ -257,6 +267,24 @@ struct compress_read_state {
 	uword address;
 	uword cursor;
 	uword length;
+};
+
+#define COMPRESSED_WRITE_PAGE_SIZE 256U
+#define COMPRESSED_WRITE_PFLASH_PAGE_SIZE 256U
+#define COMPRESSED_WRITE_DFLASH_PAGE_SIZE 128U
+#define COMPRESSED_WRITE_BLOCK_SIZE 4096U
+#define COMPRESSED_WRITE_BUFFER_SIZE (COMPRESSED_WRITE_BLOCK_SIZE + (COMPRESSED_WRITE_BLOCK_SIZE / 255U) + 16U)
+
+struct compress_write_state {
+	uword address;
+	uword remaining;
+	uword rawLength;
+	uword compressedLength;
+	uword compressedCursor;
+	uword pageSize;
+	ubyte expectedSequence;
+	ubyte compressedBuffer[COMPRESSED_WRITE_BUFFER_SIZE];
+	ubyte decompressedBuffer[COMPRESSED_WRITE_BLOCK_SIZE];
 };
 
 

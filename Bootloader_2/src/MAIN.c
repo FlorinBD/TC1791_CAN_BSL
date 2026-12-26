@@ -16,6 +16,17 @@
 #define ESR1_RESET          ((uword)0x00000002)
 #define POWERON_RESET       ((uword)0x00010000)
 
+/*
+ * TC1791 Data Flash (EEPROM) banks, non-cached, as read back with
+ * compressed_read. Each PMU exposes one DFlash window of DFLASH_BANK_SIZE.
+ */
+#define DFLASH0_BASE 0xAF000000U
+#define DFLASH1_BASE 0xAF080000U
+#define DFLASH_BANK_SIZE 0x18000U
+#define MAIN_IS_DFLASH_ADDRESS(addr) \
+	(((addr) >= DFLASH0_BASE && (addr) < (DFLASH0_BASE + DFLASH_BANK_SIZE)) \
+	|| ((addr) >= DFLASH1_BASE && (addr) < (DFLASH1_BASE + DFLASH_BANK_SIZE)))
+
 //****************************************************************************
 // @Global Variables
 //****************************************************************************
@@ -204,6 +215,7 @@ struct bootloader_state boot;
 struct password_cmd_state passwordCmdState;
 struct write_page_state writePageState;
 struct compress_read_state compressReadState;
+struct compress_write_state compressWriteState;
 
 void MAIN_sendCan(ubyte canData[]) {
 	while (CAN_ubRequestMsgObj(1) != 1)
@@ -343,7 +355,7 @@ void MAIN_CMD_unlockPassword(CAN_SWObj *cur_msg) {
 	FLASH_sendPasswords(passwordCmdState.readOrWrite, baseAddress,
 			passwordCmdState.firstPassword, secondPassword,
 			passwordCmdState.whichUCB);
-	FLASHn_FSR_t *flashFSR =
+	volatile FLASHn_FSR_t *flashFSR =
 			(passwordCmdState.whichController > 0) ? &FLASH1_FSR : &FLASH0_FSR;
 	uword flashStatus = flashFSR->reg;
 	ubyte canData[8];
@@ -361,16 +373,33 @@ void MAIN_CMD_unlockPassword(CAN_SWObj *cur_msg) {
 /*
  * 0x5: eraseFlashSector
  * Uses bytes 1-4 to set the address to erase.
- * Erases the sector.
- * Returns the flash status register content.
+ * Erases the sector that contains the address. Program Flash sectors use the
+ * Erase Sector command; Data Flash (EEPROM) sectors use Erase Phys Sector,
+ * because the plain Erase Sector command is rejected for DFlash. The two
+ * DFlash banks are whole sectors erased completely: DS0 at 0xAF000000 and
+ * DS1 at 0xAF080000. Returns the flash status register content.
  */
 void MAIN_CMD_eraseFlashSector(CAN_SWObj *cur_msg) {
 	uword address = (cur_msg->ubData[1] << 24) | (cur_msg->ubData[2] << 16)
 			| (cur_msg->ubData[3] << 8) | cur_msg->ubData[4];
-	uword baseAddress = (address >= 0x80800000) ? 0x80800000 : 0x80000000;
-	uword whichController = (address >= 0x80800000);
-	FLASHn_FSR_t *flashFSR = (whichController > 0) ? &FLASH1_FSR : &FLASH0_FSR;
-	FLASH_eraseSector(flashFSR, baseAddress, address);
+	ubyte isDFlash = MAIN_IS_DFLASH_ADDRESS(address);
+	/*
+	 * Command cycles use the DFlash bank base; PFlash uses its per-PMU bank
+	 * base. Both DFlash banks report in FLASH0_FSR (D0BUSY/D1BUSY), so DFlash
+	 * always uses FLASH0; PFlash uses its per-PMU register. Verified against
+	 * the Simos18 ASW flash driver (FUN_80881538, FUN_8088092c).
+	 */
+	uword baseAddress = isDFlash
+			? ((address >= DFLASH1_BASE) ? DFLASH1_BASE : DFLASH0_BASE)
+			: ((address >= 0x80800000U) ? 0x80800000U : 0x80000000U);
+	volatile FLASHn_FSR_t *flashFSR = isDFlash
+			? &FLASH0_FSR
+			: ((address >= 0x80800000U) ? &FLASH1_FSR : &FLASH0_FSR);
+	if (isDFlash) {
+		FLASH_erasePhysSector(flashFSR, baseAddress, address);
+	} else {
+		FLASH_eraseSector(flashFSR, baseAddress, address);
+	}
 	uword flashStatus = flashFSR->reg;
 	ubyte canData[8];
 	canData[0] = 0x5;
@@ -422,7 +451,7 @@ ubyte MAIN_CMD_writeFlashPageData(CAN_SWObj *cur_msg) {
 				(writePageState.address >= 0x80800000) ?
 						0x80800000 : 0x80000000;
 		uword whichController = (writePageState.address >= 0x80800000);
-		FLASHn_FSR_t *flashFSR =
+		volatile FLASHn_FSR_t *flashFSR =
 				(whichController > 0) ? &FLASH1_FSR : &FLASH0_FSR;
 		FLASH_writePage(flashFSR, baseAddress, writePageState.address,
 				writePageState.assemblyBuffer);
@@ -515,6 +544,231 @@ void MAIN_CMD_readCompressed(CAN_SWObj *cur_msg) {
 	}
 }
 
+#define COMPRESSED_WRITE_READY 0xA0
+#define COMPRESSED_WRITE_BLOCK_READY 0xA1
+#define COMPRESSED_WRITE_BLOCK_DONE 0xA2
+
+#define COMPRESSED_WRITE_ERR_RANGE 0x01
+#define COMPRESSED_WRITE_ERR_META 0x02
+#define COMPRESSED_WRITE_ERR_SEQUENCE 0x03
+#define COMPRESSED_WRITE_ERR_DECOMPRESS 0x04
+#define COMPRESSED_WRITE_ERR_FLASH 0x05
+#define COMPRESSED_WRITE_ERR_STATE 0x06
+
+/* PFlash FSR error bits: PFOPER(8), SQER(10), PROER(11), PFSBER(12). */
+#define FLASH_STATUS_ERROR_MASK 0x00001D00U
+/* DFlash FSR error bits: DFOPER(9), SQER(10), PROER(11). */
+#define FLASH_STATUS_ERROR_MASK_DFLASH 0x00000E00U
+
+void MAIN_sendCompressedWriteResponse(ubyte stage, ubyte error, ubyte final,
+		uword flashStatus) {
+	ubyte canData[8];
+	canData[0] = WRITE_COMPRESSED;
+	canData[1] = stage;
+	canData[2] = error;
+	canData[3] = final;
+	canData[4] = (flashStatus >> 24) & 0xFF;
+	canData[5] = (flashStatus >> 16) & 0xFF;
+	canData[6] = (flashStatus >> 8) & 0xFF;
+	canData[7] = flashStatus & 0xFF;
+	MAIN_sendCan(canData);
+}
+
+void MAIN_abortCompressedWrite(ubyte stage, ubyte error, uword flashStatus) {
+	boot.status = WAIT_COMMAND;
+	memset(&compressWriteState, 0x00, sizeof(struct compress_write_state));
+	MAIN_sendCompressedWriteResponse(stage, error, 0, flashStatus);
+}
+
+/*
+ * Returns the flash page size (256 for PFlash, 128 for DFlash/EEPROM) for a
+ * valid compressed-write range, or 0 if the range is not writable. The address
+ * and length must be aligned to the page size of the targeted array and the
+ * whole range must stay inside a single PFlash bank or DFlash bank.
+ */
+uword MAIN_compressedWritePageSize(uword address, uword length) {
+	if (length == 0U) {
+		return 0U;
+	}
+	/* Program Flash: 256-byte pages. */
+	if ((address & (COMPRESSED_WRITE_PFLASH_PAGE_SIZE - 1U)) == 0U
+			&& (length & (COMPRESSED_WRITE_PFLASH_PAGE_SIZE - 1U)) == 0U) {
+		if (address >= 0x80000000U && address < 0x80200000U
+				&& length <= (0x80200000U - address)) {
+			return COMPRESSED_WRITE_PFLASH_PAGE_SIZE;
+		}
+		if (address >= 0x80800000U && address < 0x80A00000U
+				&& length <= (0x80A00000U - address)) {
+			return COMPRESSED_WRITE_PFLASH_PAGE_SIZE;
+		}
+	}
+	/* Data Flash / EEPROM: 128-byte pages. */
+	if ((address & (COMPRESSED_WRITE_DFLASH_PAGE_SIZE - 1U)) == 0U
+			&& (length & (COMPRESSED_WRITE_DFLASH_PAGE_SIZE - 1U)) == 0U) {
+		if (address >= DFLASH0_BASE
+				&& address < (DFLASH0_BASE + DFLASH_BANK_SIZE)
+				&& length <= ((DFLASH0_BASE + DFLASH_BANK_SIZE) - address)) {
+			return COMPRESSED_WRITE_DFLASH_PAGE_SIZE;
+		}
+		if (address >= DFLASH1_BASE
+				&& address < (DFLASH1_BASE + DFLASH_BANK_SIZE)
+				&& length <= ((DFLASH1_BASE + DFLASH_BANK_SIZE) - address)) {
+			return COMPRESSED_WRITE_DFLASH_PAGE_SIZE;
+		}
+	}
+	return 0U;
+}
+
+/*
+ * 0x8: Begin an LZ4-compressed flash write.
+ * Bytes 1-4 contain the big-endian destination address and bytes 5-7 the
+ * 24-bit uncompressed length. The complete range must stay inside a single
+ * TC1791 PFlash bank (256-byte pages) or DFlash/EEPROM bank (128-byte pages),
+ * aligned to that array's page size. Flash must already be erased.
+ */
+void MAIN_CMD_writeCompressedStart(CAN_SWObj *cur_msg) {
+	uword address = (cur_msg->ubData[1] << 24) | (cur_msg->ubData[2] << 16)
+			| (cur_msg->ubData[3] << 8) | cur_msg->ubData[4];
+	uword length = (cur_msg->ubData[5] << 16) | (cur_msg->ubData[6] << 8)
+			| cur_msg->ubData[7];
+	uword pageSize = MAIN_compressedWritePageSize(address, length);
+	if (pageSize == 0U) {
+		MAIN_abortCompressedWrite(COMPRESSED_WRITE_READY,
+				COMPRESSED_WRITE_ERR_RANGE, 0);
+		return;
+	}
+	memset(&compressWriteState, 0x00, sizeof(struct compress_write_state));
+	compressWriteState.address = address;
+	compressWriteState.remaining = length;
+	compressWriteState.pageSize = pageSize;
+	boot.status = WAIT_COMPRESSED_WRITE_META;
+	MAIN_sendCompressedWriteResponse(COMPRESSED_WRITE_READY, 0, 0, 0);
+}
+
+/*
+ * Block metadata: 08 FF <raw_len:BE16> <compressed_len:BE16> 00 00.
+ * A raw block is at most 4096 bytes and must contain whole flash pages.
+ */
+void MAIN_CMD_writeCompressedMeta(CAN_SWObj *cur_msg) {
+	uword rawLength;
+	uword compressedLength;
+	if (cur_msg->ubData[0] != WRITE_COMPRESSED || cur_msg->ubData[1] != 0xFF) {
+		MAIN_abortCompressedWrite(COMPRESSED_WRITE_BLOCK_READY,
+				COMPRESSED_WRITE_ERR_STATE, 0);
+		return;
+	}
+	rawLength = (cur_msg->ubData[2] << 8) | cur_msg->ubData[3];
+	compressedLength = (cur_msg->ubData[4] << 8) | cur_msg->ubData[5];
+	if (rawLength == 0U || rawLength > COMPRESSED_WRITE_BLOCK_SIZE
+			|| (rawLength & (compressWriteState.pageSize - 1U)) != 0U
+			|| rawLength > compressWriteState.remaining
+			|| compressedLength == 0U
+			|| compressedLength > COMPRESSED_WRITE_BUFFER_SIZE) {
+		MAIN_abortCompressedWrite(COMPRESSED_WRITE_BLOCK_READY,
+				COMPRESSED_WRITE_ERR_META, 0);
+		return;
+	}
+	compressWriteState.rawLength = rawLength;
+	compressWriteState.compressedLength = compressedLength;
+	compressWriteState.compressedCursor = 0;
+	compressWriteState.expectedSequence = 0;
+	boot.status = WAIT_COMPRESSED_WRITE_DATA;
+	MAIN_sendCompressedWriteResponse(COMPRESSED_WRITE_BLOCK_READY, 0, 0, 0);
+}
+
+void MAIN_CMD_finishCompressedWriteBlock(void) {
+	int decompressedLength;
+	uword pageOffset;
+	ubyte isDFlash = (compressWriteState.pageSize
+			== COMPRESSED_WRITE_DFLASH_PAGE_SIZE);
+	/*
+	 * PFlash uses the per-PMU status register (PMU0 below 0x80800000, PMU1
+	 * at-or-above). Both DFlash banks (DS0 at 0xAF000000, DS1 at 0xAF080000)
+	 * report in FLASH0_FSR via D0BUSY / D1BUSY, so DFlash always uses FLASH0.
+	 * Verified against the Simos18 ASW flash driver (FUN_8088092c, FUN_80881454).
+	 */
+	volatile FLASHn_FSR_t *flashFSR = isDFlash
+			? &FLASH0_FSR
+			: ((compressWriteState.address >= 0x80800000U) ? &FLASH1_FSR : &FLASH0_FSR);
+	uword pflashBase = (compressWriteState.address >= 0x80800000U) ?
+			0x80800000U : 0x80000000U;
+	/*
+	 * Command cycles use the DFlash bank base; the bank is selected by this
+	 * base, not by A16 within it. Matches the ASW base resolver at 0x80881538.
+	 */
+	uword dflashBase = (compressWriteState.address >= DFLASH1_BASE) ?
+			DFLASH1_BASE : DFLASH0_BASE;
+	uword errorMask = isDFlash ?
+			FLASH_STATUS_ERROR_MASK_DFLASH : FLASH_STATUS_ERROR_MASK;
+	uword flashStatus;
+	ubyte final;
+
+	decompressedLength = LZ4_decompress_safe(
+			(const char*) compressWriteState.compressedBuffer,
+			(char*) compressWriteState.decompressedBuffer,
+			compressWriteState.compressedLength, compressWriteState.rawLength);
+	if (decompressedLength != (int) compressWriteState.rawLength) {
+		MAIN_abortCompressedWrite(COMPRESSED_WRITE_BLOCK_DONE,
+				COMPRESSED_WRITE_ERR_DECOMPRESS, 0);
+		return;
+	}
+
+	for (pageOffset = 0; pageOffset < compressWriteState.rawLength;
+			pageOffset += compressWriteState.pageSize) {
+		uword pageAddress = compressWriteState.address + pageOffset;
+		if (isDFlash) {
+			FLASH_writePageDFlash(flashFSR, dflashBase, pageAddress,
+					&compressWriteState.decompressedBuffer[pageOffset]);
+		} else {
+			FLASH_writePage(flashFSR, pflashBase, pageAddress,
+					&compressWriteState.decompressedBuffer[pageOffset]);
+		}
+		flashStatus = flashFSR->reg;
+		if ((flashStatus & errorMask) != 0U) {
+			MAIN_abortCompressedWrite(COMPRESSED_WRITE_BLOCK_DONE,
+					COMPRESSED_WRITE_ERR_FLASH, flashStatus);
+			return;
+		}
+	}
+
+	compressWriteState.address += compressWriteState.rawLength;
+	compressWriteState.remaining -= compressWriteState.rawLength;
+	final = (compressWriteState.remaining == 0U);
+	flashStatus = flashFSR->reg;
+	boot.status = final ? WAIT_COMMAND : WAIT_COMPRESSED_WRITE_META;
+	MAIN_sendCompressedWriteResponse(COMPRESSED_WRITE_BLOCK_DONE, 0, final,
+			flashStatus);
+	if (final) {
+		memset(&compressWriteState, 0x00, sizeof(struct compress_write_state));
+	}
+}
+
+/* Data frame: 08 <sequence> <six compressed bytes>. */
+void MAIN_CMD_writeCompressedData(CAN_SWObj *cur_msg) {
+	uword bytesRemaining;
+	uword bytesToCopy;
+	uword i;
+	if (cur_msg->ubData[0] != WRITE_COMPRESSED
+			|| cur_msg->ubData[1] != compressWriteState.expectedSequence) {
+		MAIN_abortCompressedWrite(COMPRESSED_WRITE_BLOCK_DONE,
+				COMPRESSED_WRITE_ERR_SEQUENCE, 0);
+		return;
+	}
+	bytesRemaining = compressWriteState.compressedLength
+			- compressWriteState.compressedCursor;
+	bytesToCopy = MIN(6U, bytesRemaining);
+	for (i = 0; i < bytesToCopy; i++) {
+		compressWriteState.compressedBuffer[compressWriteState.compressedCursor]
+				= cur_msg->ubData[i + 2];
+		compressWriteState.compressedCursor++;
+	}
+	compressWriteState.expectedSequence++;
+	if (compressWriteState.compressedCursor
+			== compressWriteState.compressedLength) {
+		MAIN_CMD_finishCompressedWriteBlock();
+	}
+}
+
 void MAIN_processMessage(CAN_SWObj *cur_msg) {
 	switch (boot.status) {
 	case WAIT_COMMAND: {
@@ -549,6 +803,9 @@ void MAIN_processMessage(CAN_SWObj *cur_msg) {
 			break;
 		case READ_COMPRESSED:
 			MAIN_CMD_readCompressed(cur_msg);
+			break;
+		case WRITE_COMPRESSED:
+			MAIN_CMD_writeCompressedStart(cur_msg);
 			break;
 		default: {
 			break;
@@ -630,6 +887,14 @@ void MAIN_processMessage(CAN_SWObj *cur_msg) {
 			break;
 		}
 		}
+		break;
+	}
+	case WAIT_COMPRESSED_WRITE_META: {
+		MAIN_CMD_writeCompressedMeta(cur_msg);
+		break;
+	}
+	case WAIT_COMPRESSED_WRITE_DATA: {
+		MAIN_CMD_writeCompressedData(cur_msg);
 		break;
 	}
 	default: {
